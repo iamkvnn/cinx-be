@@ -1,0 +1,314 @@
+# Production stack for the 4 vCPU / 8 GB VPS: the core services, notification (mail), reporting, campus (its LiveKit voice server runs on the worker),
+# recommendation, and the assistant with its Postgres. Model servers (LLM, embeddings) and the heavy AI workers run on other machines.
+# Images come from the registry (built by CI), env files from ./env/prod/ (never committed; copy the .env.example templates).
+# Run: docker compose --env-file tags.env -f docker-compose.prod.yml up -d, where tags.env holds IMAGE_PREFIX=<registry>/
+# and one <SERVICE>_TAG=<git sha> per service; CI rewrites only the tags of the services a change rebuilt.
+# Memory limits sum to about 8 GB, above the 7.9 GB of RAM: no service reaches its limit (Java uses about 70%), so real use stays near 6 GB.
+
+x-java: &java
+  restart: unless-stopped
+  networks: [cinx-network]
+  environment:
+    JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=70 -XX:+UseSerialGC"
+    # prod switches logback to JSON, so Loki can filter by field
+    SPRING_PROFILES_ACTIVE: prod
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: mysql
+    restart: unless-stopped
+    networks: [cinx-network]
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./mysql-init:/docker-entrypoint-initdb.d:ro
+    env_file: [./env/prod/mysql.env]
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -p\"$${MYSQL_ROOT_PASSWORD}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits: {memory: 1g}
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: rabbitmq
+    restart: unless-stopped
+    networks: [cinx-network]
+    # render and runner on the GCP worker consume over Tailscale; without env/prod/tailnet.env it stays on localhost
+    ports: ["${VPS_TAILNET_IP:-127.0.0.1}:5672:5672"]
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    env_file: [./env/prod/rabbitmq.env]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits: {memory: 512m}
+
+  # Short-lived keys only (rate-limit counters, authorization-change keys), so nothing is persisted.
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    restart: unless-stopped
+    networks: [cinx-network]
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "96mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits: {memory: 128m}
+
+  eureka:
+    <<: *java
+    image: ${IMAGE_PREFIX}cinx-eureka:${EUREKA_TAG:-latest}
+    container_name: eureka-server
+    healthcheck:
+      test: ["CMD-SHELL", "(wget -qO- http://localhost:8761/actuator/health || curl -s http://localhost:8761/actuator/health) | grep -q UP"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+    deploy:
+      resources:
+        limits: {memory: 384m}
+
+  # nginx on the host proxies to 127.0.0.1:9090; no other service port is published.
+  gateway:
+    <<: *java
+    image: ${IMAGE_PREFIX}cinx-gateway:${GATEWAY_TAG:-latest}
+    container_name: gateway
+    ports: ["127.0.0.1:9090:9090"]
+    env_file: [./env/prod/common.env, ./env/prod/gateway.env]
+    depends_on:
+      eureka: {condition: service_healthy}
+      redis: {condition: service_started}
+    healthcheck:
+      test: ["CMD-SHELL", "(wget -qO- http://localhost:9190/actuator/health || curl -s http://localhost:9190/actuator/health) | grep -q UP"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    deploy:
+      resources:
+        limits: {memory: 512m}
+
+  auth:
+    <<: *java
+    image: ${IMAGE_PREFIX}cinx-auth:${AUTH_TAG:-latest}
+    container_name: auth-service
+    # the runner on the GCP worker fetches its service token over Tailscale
+    ports: ["${VPS_TAILNET_IP:-127.0.0.1}:8888:8888"]
+    env_file: [./env/prod/common.env, ./env/prod/auth.env]
+    # the token signing key, made by scripts/auth-keys.sh on the VPS
+    volumes:
+      - ./env/prod/keys/auth-signing.pem:/run/secrets/auth-signing.pem:ro
+    depends_on:
+      mysql: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+      eureka: {condition: service_healthy}
+      redis: {condition: service_started}
+    healthcheck:
+      test: ["CMD-SHELL", "(wget -qO- http://localhost:8888/actuator/health || curl -s http://localhost:8888/actuator/health) | grep -q UP"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+    deploy:
+      resources:
+        limits: {memory: 640m}
+
+  user:
+    <<: *java
+    image: ${IMAGE_PREFIX}cinx-user:${USER_TAG:-latest}
+    container_name: user-service
+    env_file: [./env/prod/common.env, ./env/prod/user.env]
+    depends_on:
+      mysql: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+      eureka: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "(wget -qO- http://localhost:8089/actuator/health || curl -s http://localhost:8089/actuator/health) | grep -q UP"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+    deploy:
+      resources:
+        limits: {memory: 512m}
+
+  commerce:
+    <<: *java
+    image: ${IMAGE_PREFIX}cinx-commerce:${COMMERCE_TAG:-latest}
+    container_name: commerce-service
+    env_file: [./env/prod/common.env, ./env/prod/commerce.env]
+    depends_on:
+      mysql: {condition: service_healthy}
+      eureka: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "(wget -qO- http://localhost:8087/actuator/health || curl -s http://localhost:8087/actuator/health) | grep -q UP"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+    deploy:
+      resources:
+        limits: {memory: 640m}
+
+  learning:
+    <<: *java
+    image: ${IMAGE_PREFIX}cinx-learning:${LEARNING_TAG:-latest}
+    container_name: learning-service
+    # the runner on the GCP worker reads lab release bundles over Tailscale
+    ports: ["${VPS_TAILNET_IP:-127.0.0.1}:8084:8084"]
+    env_file: [./env/prod/common.env, ./env/prod/learning.env]
+    depends_on:
+      mysql: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+      eureka: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "(wget -qO- http://localhost:8084/actuator/health || curl -s http://localhost:8084/actuator/health) | grep -q UP"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+    deploy:
+      resources:
+        limits: {memory: 768m}
+
+  notification:
+    <<: *java
+    image: ${IMAGE_PREFIX}cinx-notification:${NOTIFICATION_TAG:-latest}
+    container_name: notification-service
+    env_file: [./env/prod/common.env, ./env/prod/notification.env]
+    depends_on:
+      mysql: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+      eureka: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "(wget -qO- http://localhost:8086/actuator/health || curl -s http://localhost:8086/actuator/health) | grep -q UP"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+    deploy:
+      resources:
+        limits: {memory: 512m}
+
+  reporting:
+    <<: *java
+    image: ${IMAGE_PREFIX}cinx-reporting:${REPORTING_TAG:-latest}
+    container_name: reporting-service
+    env_file: [./env/prod/common.env, ./env/prod/reporting.env]
+    depends_on:
+      mysql: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+      eureka: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "(wget -qO- http://localhost:8091/actuator/health || curl -s http://localhost:8091/actuator/health) | grep -q UP"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+    deploy:
+      resources:
+        limits: {memory: 512m}
+
+  # Course search and recommendations. Embeddings come from the GPU machine; the schema is migrated before uvicorn.
+  recommendation:
+    image: ${IMAGE_PREFIX}cinx-recommendation:${RECOMMENDATION_TAG:-latest}
+    container_name: recommendation-service
+    restart: unless-stopped
+    networks: [cinx-network]
+    command: ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8090"]
+    env_file: [./env/prod/common.env, ./env/prod/recommendation.env]
+    depends_on:
+      mysql: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8090/metrics', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    deploy:
+      resources:
+        limits: {memory: 512m}
+
+  # Campus realtime (Colyseus). The gateway proxies /campus/** and /api/v1/campus/** to it; it publishes no port.
+  campus:
+    image: ${IMAGE_PREFIX}cinx-campus:${CAMPUS_TAG:-latest}
+    container_name: campus-service
+    restart: unless-stopped
+    networks: [cinx-network]
+    env_file: [./env/prod/common.env, ./env/prod/campus.env]
+    depends_on:
+      mysql: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+      auth: {condition: service_started}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:2567/health >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    deploy:
+      resources:
+        limits: {memory: 384m}
+
+  # Assistant store: sessions, pending actions, audit, DBOS workflow state and pgvector.
+  postgres:
+    image: pgvector/pgvector:pg17
+    container_name: postgres
+    restart: unless-stopped
+    networks: [cinx-network]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    env_file: [./env/prod/postgres.env]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits: {memory: 384m}
+
+  # The image never changes its own schema, so migrations run before uvicorn.
+  assistant:
+    image: ${IMAGE_PREFIX}cinx-assistant:${ASSISTANT_TAG:-latest}
+    container_name: assistant-service
+    restart: unless-stopped
+    networks: [cinx-network]
+    command: ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8092"]
+    env_file: [./env/prod/common.env, ./env/prod/assistant.env]
+    depends_on:
+      postgres: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+      auth: {condition: service_started}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8092/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    deploy:
+      resources:
+        limits: {memory: 768m}
+
+networks:
+  cinx-network:
+    name: cinx-network
+
+volumes:
+  mysql-data:
+  rabbitmq-data:
+  postgres-data:

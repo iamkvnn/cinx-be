@@ -34,3 +34,5 @@ application-dev.yaml
 .env
 cinx-d9301-72bfc680e59c.json
 AGENTS.md
+# production Grafana admin password, created on the GCP VM
+observability/prod/gcp/observability.env
